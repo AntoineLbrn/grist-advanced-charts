@@ -7,7 +7,7 @@ import { renderSite } from '../render/site.js';
 import { applyTheme, applyDesign } from '../theme/apply.js';
 import { PALETTES, FONT_PAIRS } from '../theme/palettes.js';
 import * as bridge from '../grist/bridge.js';
-import { tablesInConfig } from '../data/provider.js';
+import { DEFAULT_ROW_FILTERS, tablesInConfig } from '../data/provider.js';
 import { openBlockEditor } from './block-editor.js';
 import { newBlock } from './new-block.js';
 import { findBlockIn, flattenBlocks, emptyCells } from '../data/grid.js';
@@ -16,7 +16,7 @@ import { openGuidedWizard } from './wizard.js';
 import { openBlockChooser } from './chooser.js';
 import { openTemplatePicker } from './template-picker.js';
 import { makeBlocksSortable, makeTabsSortable, makePagesSortable } from './dnd.js';
-import { openDrawer, closeDrawer, field, textInput, selectInput, checkboxRow, segmented, colorInput, subhead, divider, primaryBtn, ghostBtn } from './ui.js';
+import { openDrawer, closeDrawer, field, textInput, selectInput, tablePicker, checkboxRow, segmented, colorInput, subhead, divider, primaryBtn, ghostBtn } from './ui.js';
 import { heroEditorBody } from './hero-editor.js';
 import { readFileAsDataURL } from './imageutil.js';
 import { VERSION } from '../version.js';
@@ -37,6 +37,7 @@ let markTimer = null, pendingLabel = null;
 export function openBuilder(opts) {
   working = clone(opts.config);
   provider = opts.provider; live = !!opts.live; root = opts.root; onExit = opts.onExit;
+  provider.setRowFilters?.(working.rowFilters);
   // On the page that was showing when Edit was pressed. It always opened on the first one, so
   // "Cafés, Edit, Add Section" put the new block on the Overview (the Glutbohne case study, 3.10.12).
   activeTabId = (opts.tabId && (working.tabs || []).some((t) => t.id === opts.tabId)) ? opts.tabId : (working.tabs?.[0]?.id || null);
@@ -78,6 +79,7 @@ function goTo(i) {
   if (i < 0 || i >= history.length || i === cursor) return;
   cursor = i;
   working = JSON.parse(history[i].json);
+  provider.setRowFilters?.(working.rowFilters);
   if (!(working.tabs || []).some((t) => t.id === activeTabId)) activeTabId = working.tabs?.[0]?.id || null;
   dirty = cursor !== savedCursor;
   applyTheme(working.theme, root);
@@ -208,6 +210,7 @@ function buildEditBar() {
 const SETTINGS_ITEMS = [
   { ic: 'palette', title: 'Theme & colors', desc: 'Palette, font pairing, light or dark', open: () => openThemePanel() },
   { ic: 'sliders', title: 'Design', desc: 'Corners, spacing, shadows and card style', open: () => openDesignPanel() },
+  { ic: 'filter', title: 'Row filters', desc: 'Exclude rows by a yes/no column', open: () => openRowFiltersPanel() },
   { ic: 'layout', title: 'Pages', desc: 'Add, rename, reorder or remove pages', open: () => openTabsPanel() },
   { ic: 'type', title: 'Header', desc: 'Site name, logo and the navigation menu', open: () => openHeaderPanel() },
   { ic: 'menu', title: 'Footer', desc: 'Footer text, links and the credit line', open: () => openFooterPanel() },
@@ -268,6 +271,7 @@ async function switchDashboard(id) {
   const cfg = (await bridge.loadConfig(id)) || blankSite();
   if (live) { try { await provider.prime?.(tablesInConfig(cfg)); } catch (e) { console.warn('[ANUPRESS] could not load the dashboard\'s tables', e); } }
   working = clone(cfg);
+  provider.setRowFilters?.(working.rowFilters);
   activeTabId = working.tabs?.[0]?.id || null;
   // A fresh session: undo cannot lead back into another dashboard's design.
   history = [{ label: `Switched to ${target.name}`, at: Date.now(), json: JSON.stringify(working) }];
@@ -395,6 +399,7 @@ function openTemplatesPanel() {
     onSwitched: (id, name) => { installedAs = name; },
     onApply: (newConfig) => {
       working = newConfig;
+      provider.setRowFilters?.(working.rowFilters);
       activeTabId = working.tabs?.[0]?.id || null;
       if (installedAs) {
         history = [{ label: `Installed ${installedAs} as a new dashboard`, at: Date.now(), json: JSON.stringify(working) }];
@@ -486,6 +491,79 @@ function openDesignPanel() {
     field('Text size', segmented([{ value: 0.92, label: 'Small' }, { value: 1, label: 'Normal' }, { value: 1.12, label: 'Large' }], d.fontScale ?? 1, (v) => { d.fontScale = Number(v); apply(); })),
     el('p', { class: 'ap-muted', style: { fontSize: '12px', marginTop: '6px' }, text: 'These apply site-wide, in both light and dark themes.' }),
   ], footer: settingsFooter() });
+}
+
+// Permanent source filters are stored with this dashboard and applied by its shared provider.
+function openRowFiltersPanel() {
+  markContext = 'Changed row filters';
+  const filters = clone(Array.isArray(working.rowFilters) ? working.rowFilters : DEFAULT_ROW_FILTERS);
+  const booleanColumns = (tableId) => {
+    if (!tableId) return [];
+    return (provider.columns(tableId) || []).filter((c) => /^Bool(?:ean)?$/i.test(String(c.type || '')));
+  };
+
+  const rowsHost = el('div', { style: { display: 'grid', gap: '10px' } });
+  const commit = () => {
+    working.rowFilters = clone(filters);
+    provider.setRowFilters?.(working.rowFilters);
+    mark('Changed row filters');
+    rerenderSoon();
+  };
+  const drawRows = () => {
+    rowsHost.replaceChildren(...filters.map((rule, index) => {
+      const cols = booleanColumns(rule.tableId);
+      const columnOptions = [
+        { value: '', label: cols.length ? 'Choose a yes/no column' : 'No yes/no columns in this table' },
+        ...cols.map((c) => ({ value: c.id, label: c.label || c.id })),
+      ];
+      const columnInput = selectInput(columnOptions, rule.columnId || '', (value) => {
+        rule.columnId = value; commit();
+      });
+      columnInput.disabled = !cols.length;
+
+      const remove = ghostBtn('Remove', () => {
+        filters.splice(index, 1); commit(); drawRows();
+      });
+      remove.classList.add('ap-btn--sm');
+      return el('div', { class: 'ap-card', style: { padding: '12px', display: 'grid', gap: '8px' } }, [
+        field('Table', tablePicker(provider, rule.tableId || '', (value) => {
+          rule.tableId = value;
+          rule.columnId = '';
+          commit();
+          drawRows();
+        }, { blank: 'Choose a table' })),
+        field('Yes/no column', columnInput, 'Only Boolean columns can be selected.'),
+        field('Keep rows where value is', selectInput([
+          { value: 'true', label: 'True' }, { value: 'false', label: 'False' },
+        ], rule.keepValue === false ? 'false' : 'true', (value) => {
+          rule.keepValue = value === 'true'; commit();
+        })),
+        el('div', { class: 'ap-row', style: { justifyContent: 'flex-end' } }, [remove]),
+      ]);
+    }));
+    if (!filters.length) {
+      rowsHost.append(el('div', { class: 'ap-muted', style: { fontSize: '13px' }, text: 'No permanent row filters. All rows are included.' }));
+    }
+  };
+  const add = ghostBtn('Add row filter', () => {
+    const tableId = provider.defaultTable() || provider.tables()?.[0]?.id || '';
+    const column = booleanColumns(tableId)[0];
+    filters.push({ tableId, columnId: column?.id || '', keepValue: true });
+    commit();
+    drawRows();
+  });
+  add.disabled = !(provider.tables() || []).length;
+  drawRows();
+  openDrawer({
+    title: 'Row filters',
+    body: [
+      el('p', { class: 'ap-muted', style: { fontSize: '13px' },
+        text: 'These filters apply to this dashboard before rows reach its charts, cards, tables, and other blocks. Only rows with the selected Boolean value are included.' }),
+      rowsHost,
+      el('div', { style: { marginTop: '12px' } }, [add]),
+    ],
+    footer: settingsFooter(),
+  });
 }
 
 // ---------------- Header ----------------

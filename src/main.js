@@ -86,6 +86,7 @@ async function boot() {
         app.config = saved;
         const gp = new GristProvider();
         await gp.init();
+        gp.setRowFilters(saved.rowFilters);
         await gp.prime(tablesInConfig(saved));
         if (gp.tables().length) { app.provider = gp; app.live = true; }
       }
@@ -222,6 +223,7 @@ async function startEdit() {
         if (gp.tables().length) {
           // Map the default site onto the user's first real table if we were on demo data.
           if (!app.live) app.config = adaptConfigToTable(app.config, gp);
+          gp.setRowFilters(app.config.rowFilters);
           await gp.prime(tablesInConfig(app.config));
           provider = gp; live = true;
         } else {

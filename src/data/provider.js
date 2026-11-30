@@ -7,7 +7,29 @@ import * as grist from '../grist/bridge.js';
 import { clone } from '../util.js';
 import { flattenBlocks } from './grid.js';
 
+// Shown for saved dashboards that predate configurable row filters. A saved empty array means
+// the author explicitly removed all filters.
+export const DEFAULT_ROW_FILTERS = Object.freeze([
+  Object.freeze({ tableId: 'PUBLICATION2', columnId: 'Financement_SPHINX_', keepValue: true }),
+]);
+
+function validRowFilters(filters) {
+  const source = Array.isArray(filters) ? filters : DEFAULT_ROW_FILTERS;
+  return source.filter((filter) =>
+    filter && typeof filter.tableId === 'string' && filter.tableId &&
+    typeof filter.columnId === 'string' && filter.columnId &&
+    typeof filter.keepValue === 'boolean');
+}
+
+export function filterRecords(tableId, records, configuredFilters = DEFAULT_ROW_FILTERS) {
+  const filters = validRowFilters(configuredFilters).filter((filter) => filter.tableId === tableId);
+  if (!filters.length || !Array.isArray(records)) return records;
+  return records.filter((row) => filters.every(({ columnId, keepValue }) => row?.[columnId] === keepValue));
+}
+
 class BaseProvider {
+  constructor() { this.setRowFilters(); }
+  setRowFilters(filters) { this._rowFilters = validRowFilters(filters); }
   tables() { return []; }
   columns() { return []; }
   records() { return []; }
@@ -31,7 +53,10 @@ export class DummyProvider extends BaseProvider {
   constructor(data = DUMMY_DATA) { super(); this.data = data; }
   tables() { return Object.values(this.data.tables).map((t) => ({ id: t.id, label: t.label })); }
   columns(tableId) { return (this.data.tables[tableId || this.data.defaultTable]?.columns) || []; }
-  records(tableId) { return (this.data.tables[tableId || this.data.defaultTable]?.records) || []; }
+  records(tableId) {
+    const id = tableId || this.data.defaultTable;
+    return filterRecords(id, this.data.tables[id]?.records || [], this._rowFilters);
+  }
   defaultTable() { return this.data.defaultTable; }
   // No real backing store to write to — mutate the demo row in place so the widget still feels
   // interactive in Demo mode, matching how every other "connect real Grist later" affordance here
@@ -132,8 +157,8 @@ export class GristProvider extends BaseProvider {
   _labelsFor(refTable, visibleCol) {
     const key = refTable + '|' + (visibleCol || '');
     if (this._refLabels.has(key)) return this._refLabels.get(key);
-    const rows = this._rows.get(refTable);
-    if (!rows) return null;          // not loaded; formatCellValue falls back to the row id
+    if (!this._rows.has(refTable)) return null;
+    const rows = this.records(refTable);
     const map = Object.create(null);
     for (const r of rows) map[r.id] = visibleCol ? r[visibleCol] : r.id;
     this._refLabels.set(key, map);
@@ -211,7 +236,8 @@ export class GristProvider extends BaseProvider {
     const cols = await this._loadColumns(id);
     const rows = await grist.getRecords(id, cols);
     this._rows.set(id, rows);
-    return rows;
+    this._refLabels.clear();
+    return filterRecords(id, rows, this._rowFilters);
   }
   // Every table this provider holds rows for, read again, and swapped in only once all of them have
   // arrived: a page drawn halfway through never shows a table emptied for its reload. The labels of
@@ -236,7 +262,10 @@ export class GristProvider extends BaseProvider {
   // succeeded — never optimistic-update-then-hope.
   async updateRecord(table, rowId, fields) {
     const ok = await grist.updateRecord(table, rowId, fields);
-    if (ok) { const row = this._rows.get(table)?.find((r) => r.id === rowId); if (row) Object.assign(row, fields); }
+    if (ok) {
+      const row = this._rows.get(table)?.find((r) => r.id === rowId);
+      if (row) { Object.assign(row, fields); this._refLabels.clear(); }
+    }
     return ok;
   }
 
@@ -248,7 +277,10 @@ export class GristProvider extends BaseProvider {
     for (const c of cols) if (c.refTable) c.refLabels = this._labelsFor(c.refTable, c.refVisibleCol);
     return cols;
   }
-  records(tableId) { return this._rows.get(tableId || this._default) || []; }
+  records(tableId) {
+    const id = tableId || this._default;
+    return filterRecords(id, this._rows.get(id) || [], this._rowFilters);
+  }
   defaultTable() { return this._default; }
 }
 
